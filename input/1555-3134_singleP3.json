@@ -1,28 +1,28 @@
 {
+    "field": {
+        "nlos": 128,
+        "nopen": 60,
+        "size": 5000,
+        "nclosed": 15
+    },
+    "sparks": {
+        "model": "solidbody",
+        "mc": { "n_steps": 1024, "save_every": 10, "speedup": 10.1 },
+        "lbc": { "co_angl": 0.0 },
+        "init": { "method": "ellipse", "rfs": [0.56], "num": 5, "spacing": "t", "phase": 0.0 }
+    },
+    "anomalies": [],
     "psr": {
         "P0": 0.518,
         "R": 10000,
         "PDOT": 6.23e-17,
         "alpha": 30.0,
-        "beta": 3.8,
-        "R_em": 350000,
-        "spark_radius": 58.0,
-        "P3": 17.54,
+        "beta": 5.3,
+        "R_em": 500000,
+        "spark_radius": 42.0,
+        "P3": 10.2,
         "npulse": 1536,
         "noise_level": 0.08,
-        "output_num": 18
-    },
-    "field": {
-        "size": 5000,
-        "nlos": 128,
-        "nopen": 60,
-        "nclosed": 15
-    },
-    "sparks": {
-        "model": "solidbody",
-        "mc": { "n_steps": 2000, "save_every": 40, "speedup": 10.1 },
-        "lbc": { "co_angl": 0.0 },
-        "init": { "method": "ellipse", "rfs": [0.56], "num": 6, "spacing": "t", "phase": 0.0 }
-    },
-    "anomalies": []
+        "output_num": 21
+    }
 }

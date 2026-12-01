@@ -1008,6 +1008,64 @@ module Sparks
 
     end
 
+    function init_sparks1_ellipse_picksparksnum(psr; rfs=[0.5], num=5, spacing="t", phase=0.0)
+        if isnothing(psr.ellipse_fit)
+            println("Generate open lines first: Lines.generate_open!()!")
+            return
+        end
+        ef = psr.ellipse_fit
+
+        # Obsługa pojedynczej liczby (stare zachowanie) LUB tablicy per track (np. [4, 5])
+        counts = if isa(num, AbstractVector)
+            @assert length(num) == length(rfs) "Długość `num` ($(length(num))) musi być równa długości `rfs` ($(length(rfs)))!"
+            Int.(collect(num))
+        else
+            [max(1, round(Int, num * rf / rfs[1])) for rf in rfs]
+        end
+
+        phases_deg = isa(phase, AbstractVector) ? Float64.(collect(phase)) : fill(Float64(phase), length(rfs))
+
+        sparks = Vector{Vector{Float64}}()
+
+        for (idx, rf) in enumerate(rfs)
+            n_sp = counts[idx]
+            ph0 = deg2rad(phases_deg[idx])
+
+            # Wyznaczenie kątów parametru t na elipsie
+            ts = if spacing == "t"
+                [ph0 + 2π * (k - 1) / n_sp for k in 1:n_sp]
+            else
+                # Równe odległości łukowe wzdłuż obwodu elipsy
+                n_grid = 2000
+                t_grid = range(0.0, 2π, length=n_grid + 1)
+                xs = rf .* ef.a .* cos.(t_grid)
+                ys = rf .* ef.b .* sin.(t_grid)
+                ds = hypot.(diff(xs), diff(ys))
+                cum_s = vcat(0.0, cumsum(ds))
+                total_s = cum_s[end]
+                out_t = Float64[]
+                for k in 1:n_sp
+                    target_s = mod(total_s * (k - 1) / n_sp, total_s)
+                    j = searchsortedlast(cum_s, target_s)
+                    j = clamp(j, 1, n_grid)
+                    frac = (target_s - cum_s[j]) / max(cum_s[j + 1] - cum_s[j], 1e-12)
+                    push!(out_t, ph0 + t_grid[j] + frac * (t_grid[j + 1] - t_grid[j]))
+                end
+                out_t
+            end
+
+            for t in ts
+                u = ef.center_local[1] + rf * ef.a * cos(t) * cos(ef.θ) - rf * ef.b * sin(t) * sin(ef.θ)
+                v = ef.center_local[2] + rf * ef.a * cos(t) * sin(ef.θ) + rf * ef.b * sin(t) * cos(ef.θ)
+                p = ef.centroid + u * ef.x_hat + v * ef.y_hat
+                push!(sparks, p / norm(p) * psr.r)
+            end
+        end
+
+        psr.sparks = sparks
+        println("Initialized $(length(sparks)) sparks across $(length(rfs)) track(s): counts=$counts")
+    end
+
 
 
 end # module end

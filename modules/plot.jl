@@ -3144,7 +3144,474 @@ module Plot
         display(fig)
         return fig
     end
+    """
+    slrfs_basu(psr; start=1, number=nothing, nfft=256, step=50,
+               n_peaks=:auto, peak_freqs=nothing, min_df=0.02,
+               peak_rel_thresh=0.50, df_window=:auto, snr_thresh=3.0,
+               rel_amp_floor=0.22, mean_stride=2,
+               shift_peak_to_zero=true, ref_lon=nothing,
+               flip_phase=false, align_across_gaps=true,
+               darkness=0.95, cmap=:inferno, psr_name="", save_path=nothing)
 
+    Universal 6-panel Sliding LRFS figure following Basu & Mitra (2018) Figs. 2–5.
+    """
+    function slrfs_basu(psr;
+                        start=1, number=nothing,
+                        nfft=256, step=50,
+                        n_peaks=:auto, peak_freqs=nothing,
+                        min_df=0.02, peak_rel_thresh=0.50,
+                        df_window=:auto, snr_thresh=3.0,
+                        rel_amp_floor=0.22, mean_stride=2,
+                        shift_peak_to_zero=true, ref_lon=nothing,
+                        flip_phase=false, align_across_gaps=true,
+                        darkness=0.95, cmap=:inferno,
+                        psr_name="", save_path=nothing)
 
+        data = psr.pulses
+        num_total, n_bins = size(data)
+        number = isnothing(number) ? (num_total - start + 1) : min(number, num_total - start + 1)
+        da = data[start:(start + number - 1), :]
+        n_pulses = size(da, 1)
 
+        if nfft > n_pulses
+            @warn "nfft=$nfft exceeds available pulses ($n_pulses); clamping to nfft=$nfft."
+            nfft = n_pulses
+        end
+
+        # --- 1. Average profile & longitude axis ---
+        avg_profile = vec(mean(da, dims=1))
+        ref_bin = isnothing(ref_lon) ? argmax(avg_profile) : argmin(abs.(psr.longitudes .- ref_lon))
+        lons = shift_peak_to_zero ? (psr.longitudes .- psr.longitudes[ref_bin]) : copy(psr.longitudes)
+
+        pmin, pmax = extrema(avg_profile)
+        prof_scale = max(pmax - pmin, 1e-12)
+        norm_prof = (avg_profile .- pmin) ./ prof_scale
+
+        # --- 2. Pass 1: Sliding FFTs across all windows ---
+        freqs = collect(rfftfreq(nfft))
+        n_freq = length(freqs)
+        df_bin = n_freq > 1 ? (freqs[2] - freqs[1]) : 1.0
+
+        starts = collect(1:step:(n_pulses - nfft + 1))
+        isempty(starts) && (starts = [1])
+        n_win = length(starts)
+        start_pulses = Float64.(starts .+ (start - 1))
+
+        fft_list = Vector{Matrix{ComplexF64}}(undef, n_win)
+        lrfs_time = zeros(Float64, n_freq, n_win)
+
+        for (k, s) in enumerate(starts)
+            block = @view da[s:(s + nfft - 1), :]
+            ft = rfft(block .- mean(block, dims=1), 1)
+            ft[1, :] .= 0.0 + 0.0im # remove DC
+            fft_list[k] = ft
+            lrfs_time[:, k] = vec(mean(abs.(ft), dims=2))
+        end
+
+        avg_spec = vec(mean(lrfs_time, dims=2))
+        spec_max = max(maximum(avg_spec), 1e-12)
+        avg_spec ./= spec_max
+        lrfs_time ./= spec_max
+
+        win_peak_trace = vec(maximum(lrfs_time, dims=1))
+        wmax = max(maximum(win_peak_trace), 1e-12)
+        win_peak_trace ./= wmax
+
+        # --- 3. Universal peak detection ---
+        b_med = n_freq > 2 ? median(@view avg_spec[2:end]) : 0.0
+        b_mad = n_freq > 2 ? 1.4826 * median(abs.(@view(avg_spec[2:end]) .- b_med)) : 0.0
+        h_max = n_freq > 1 ? max(maximum(@view avg_spec[2:end]) - b_med, 1e-12) : 1.0
+
+        peak_indices = Int[]
+        if !isnothing(peak_freqs)
+            for f_target in peak_freqs
+                idx = argmin(abs.(freqs .- f_target))
+                push!(peak_indices, max(2, idx))
+            end
+        else
+            min_sep_bins = max(2, round(Int, min_df / df_bin))
+            candidates = Int[]
+            for i in 2:(n_freq - 1)
+                if avg_spec[i] > avg_spec[i - 1] && avg_spec[i] >= avg_spec[i + 1]
+                    push!(candidates, i)
+                end
+            end
+            if n_freq >= 2 && avg_spec[end] > avg_spec[end - 1]
+                push!(candidates, n_freq)
+            end
+            sort!(candidates, by = i -> avg_spec[i], rev = true)
+
+            max_wanted = (n_peaks === :auto) ? 4 : max(1, Int(n_peaks))
+            for idx in candidates
+                all(abs(idx - p) >= min_sep_bins for p in peak_indices) || continue
+                if n_peaks === :auto && !isempty(peak_indices)
+                    prom = avg_spec[idx] - b_med
+                    (prom >= peak_rel_thresh * h_max && prom > 4.0 * b_mad) || continue
+                end
+                push!(peak_indices, idx)
+                length(peak_indices) == max_wanted && break
+            end
+            if isempty(peak_indices) && n_freq >= 2
+                push!(peak_indices, argmax(@view avg_spec[2:end]) + 1)
+            end
+        end
+
+        sort!(peak_indices)
+        f_peaks = freqs[peak_indices]
+        n_pk = length(f_peaks)
+
+        # --- 4. Per-peak search half-widths ---
+        half_widths = zeros(Float64, n_pk)
+        for p in 1:n_pk
+            if df_window === :auto
+                idx = peak_indices[p]
+                half_lvl = b_med + 0.5 * (avg_spec[idx] - b_med)
+                li = idx
+                while li > 2 && avg_spec[li - 1] >= half_lvl
+                    li -= 1
+                end
+                ri = idx
+                while ri < n_freq && avg_spec[ri + 1] >= half_lvl
+                    ri += 1
+                end
+                fwhm = max(df_bin, (ri - li) * df_bin)
+                hw = clamp(3.0 * (fwhm / 2.355), 1.5 * df_bin, 0.04)
+                if n_pk > 1
+                    nearest_gap = minimum(abs(f_peaks[p] - f_peaks[q]) for q in 1:n_pk if q != p)
+                    hw = min(hw, 0.45 * nearest_gap)
+                end
+                half_widths[p] = max(hw, df_bin)
+            else
+                half_widths[p] = Float64(df_window)
+            end
+        end
+
+        println("slrfs_basu ($n_win windows, nfft=$nfft, step=$step):")
+        for p in 1:n_pk
+            f0 = f_peaks[p]
+            p3 = f0 > 0 ? 1.0 / f0 : Inf
+            println("  Peak $p: f = $(round(f0, digits=4)) cy/P  (P3 = $(round(p3, digits=2)) P0, ±$(round(half_widths[p], digits=4)) cy/P)")
+        end
+
+        # Peak-excluded baseline frequency bins
+        is_noise_f = trues(n_freq)
+        is_noise_f[1] = false
+        for p in 1:n_pk
+            excl = max(half_widths[p] * 1.5, 0.02)
+            for i in 2:n_freq
+                abs(freqs[i] - f_peaks[p]) <= excl && (is_noise_f[i] = false)
+            end
+        end
+        noise_bins = findall(is_noise_f)
+        isempty(noise_bins) && (noise_bins = collect(2:n_freq))
+
+        # Helpers for component detection and unwrapping
+        function find_valid_runs(mask::AbstractVector{Bool}, anchor_b::Int)
+            n = length(mask)
+            runs = UnitRange{Int}[]
+            i = 1
+            while i <= n
+                if mask[i]
+                    j = i
+                    while j < n && mask[j + 1]
+                        j += 1
+                    end
+                    push!(runs, i:j)
+                    i = j + 1
+                else
+                    i += 1
+                end
+            end
+            filter!(r -> length(r) >= 3 || (anchor_b in r), runs)
+            return runs
+        end
+
+        function unwrap_run!(out, ph_deg, r::UnitRange{Int}, anchor::Int, start_val::Float64)
+            out[anchor] = start_val
+            for b in (anchor + 1):last(r)
+                d = mod(ph_deg[b] - ph_deg[b - 1] + 180.0, 360.0) - 180.0
+                out[b] = out[b - 1] + d
+            end
+            for b in (anchor - 1):-1:first(r)
+                d = mod(ph_deg[b] - ph_deg[b + 1] + 180.0, 360.0) - 180.0
+                out[b] = out[b + 1] + d
+            end
+        end
+
+        # --- 5. Pass 2: Extract amplitude & coherent aligned phase clouds ---
+        phase_sign = flip_phase ? -1.0 : 1.0
+        min_hits   = max(1, div(n_win, 5))
+
+        amp_clouds_x = [Float64[] for _ in 1:n_pk]
+        amp_clouds_y = [Float64[] for _ in 1:n_pk]
+        ph_clouds_x  = [Float64[] for _ in 1:n_pk]
+        ph_clouds_y  = [Float64[] for _ in 1:n_pk]
+        amp_mat      = [fill(NaN, n_win, n_bins) for _ in 1:n_pk]
+        ph_mat       = [fill(NaN, n_win, n_bins) for _ in 1:n_pk]
+
+        for p in 1:n_pk
+            band = findall(f -> (f > 0.0) && (abs(f - f_peaks[p]) <= half_widths[p]), freqs)
+            isempty(band) && continue
+
+            raw_amps  = zeros(Float64, n_win, n_bins)
+            raw_ph    = zeros(Float64, n_win, n_bins)
+            valid_mat = falses(n_win, n_bins)
+
+            for k in 1:n_win
+                ft = fft_list[k]
+                amp = abs.(ft)
+
+                # Pick ONE coherent frequency bin per window (prevents per-bin doublet hopping)
+                f_i = band[argmax(@view lrfs_time[band, k])]
+                row_amp = @view amp[f_i, :]
+                row_max = maximum(row_amp)
+
+                for b in 1:n_bins
+                    a_val = row_amp[b]
+                    nb = @view amp[noise_bins, b]
+                    thresh = max(mean(nb) + snr_thresh * std(nb), rel_amp_floor * row_max)
+
+                    raw_amps[k, b] = (2.0 * a_val / nfft) / prof_scale
+                    raw_ph[k, b]   = phase_sign * rad2deg(angle(ft[f_i, b]))
+                    if a_val > thresh
+                        valid_mat[k, b] = true
+                    end
+                end
+            end
+
+            # Choose anchor bin (prefer profile peak, fallback to peak's strongest bin)
+            ref_hits = count(@view valid_mat[:, ref_bin])
+            anchor_b = (ref_hits >= max(1, round(Int, 0.25 * n_win))) ?
+                ref_bin : argmax(vec(mean(raw_amps, dims=1)))
+
+            # Build circular-mean reference phase track across windows to lock 360° branches
+            valid_global = [count(@view valid_mat[:, b]) >= min_hits for b in 1:n_bins]
+            circ_mean = fill(NaN, n_bins)
+            for b in 1:n_bins
+                valid_global[b] || continue
+                sx = 0.0; sy = 0.0; cnt = 0
+                for k in 1:n_win
+                    if valid_mat[k, anchor_b] && valid_mat[k, b]
+                        rad = deg2rad(raw_ph[k, b] - raw_ph[k, anchor_b])
+                        sx += cos(rad); sy += sin(rad); cnt += 1
+                    end
+                end
+                cnt > 0 && (circ_mean[b] = rad2deg(atan(sy, sx)))
+            end
+
+            # Unwrap the clean circular-mean track once
+            ref_phase = fill(NaN, n_bins)
+            g_runs = find_valid_runs(valid_global .& isfinite.(circ_mean), anchor_b)
+            g_ref_idx = findfirst(r -> anchor_b in r, g_runs)
+            med_slope = 0.0
+
+            if !isnothing(g_ref_idx)
+                rr = g_runs[g_ref_idx]
+                unwrap_run!(ref_phase, circ_mean, rr, anchor_b, 0.0)
+                if length(rr) >= 3
+                    xs, ys = lons[rr], ref_phase[rr]
+                    xm, ym = mean(xs), mean(ys)
+                    denom = sum((xs .- xm).^2)
+                    med_slope = denom > 0 ? sum((xs .- xm) .* (ys .- ym)) / denom : 0.0
+                end
+                for (r_idx, r) in enumerate(g_runs)
+                    r_idx == g_ref_idx && continue
+                    a0 = first(r)
+                    init_val = mod(circ_mean[a0] + 180.0, 360.0) - 180.0
+                    unwrap_run!(ref_phase, circ_mean, r, a0, init_val)
+                    if align_across_gaps
+                        expected = med_slope * (mean(lons[r]) - lons[anchor_b])
+                        shift_k = round((expected - mean(ref_phase[r])) / 360.0)
+                        ref_phase[r] .+= 360.0 * shift_k
+                    end
+                end
+            end
+
+            # Unwrap each individual window and lock every component run onto ref_phase
+            for k in 1:n_win
+                runs = find_valid_runs(@view(valid_mat[k, :]), anchor_b)
+                clean_mask = falses(n_bins)
+                for r in runs
+                    clean_mask[r] .= true
+                end
+
+                # Record amplitudes (cleaned of 1–2 bin edge islands)
+                for b in 1:n_bins
+                    if clean_mask[b]
+                        push!(amp_clouds_x[p], lons[b])
+                        push!(amp_clouds_y[p], raw_amps[k, b])
+                        amp_mat[p][k, b] = raw_amps[k, b]
+                    end
+                end
+
+                valid_mat[k, anchor_b] || continue
+                ref_run_idx = findfirst(r -> anchor_b in r, runs)
+                isnothing(ref_run_idx) && continue
+
+                rel_deg = @view(raw_ph[k, :]) .- raw_ph[k, anchor_b]
+                unwrapped = fill(NaN, n_bins)
+
+                for (r_idx, r) in enumerate(runs)
+                    if r_idx == ref_run_idx
+                        unwrap_run!(unwrapped, rel_deg, r, anchor_b, 0.0)
+                    else
+                        a0 = first(r)
+                        init_val = mod(rel_deg[a0] + 180.0, 360.0) - 180.0
+                        unwrap_run!(unwrapped, rel_deg, r, a0, init_val)
+
+                        overlap = [b for b in r if isfinite(ref_phase[b])]
+                        if !isempty(overlap)
+                            shift_k = round(mean(ref_phase[b] - unwrapped[b] for b in overlap) / 360.0)
+                            unwrapped[r] .+= 360.0 * shift_k
+                        elseif align_across_gaps
+                            expected = med_slope * (mean(lons[r]) - lons[anchor_b])
+                            shift_k = round((expected - mean(unwrapped[r])) / 360.0)
+                            unwrapped[r] .+= 360.0 * shift_k
+                        end
+                    end
+                end
+
+                for b in 1:n_bins
+                    if clean_mask[b] && isfinite(unwrapped[b])
+                        push!(ph_clouds_x[p], lons[b])
+                        push!(ph_clouds_y[p], unwrapped[b])
+                        ph_mat[p][k, b] = unwrapped[b]
+                    end
+                end
+            end
+        end
+
+        # --- 6. Build 6-Panel Figure ---
+        fig = Figure(size = (1180, 720), fontsize = 10)
+        gl_left  = fig[1, 1] = GridLayout()
+        gl_right = fig[1, 2] = GridLayout()
+
+        prefix = isempty(psr_name) ? "" : "$psr_name   "
+        peak_hdr = "Peak(LRFS)=" * join([string(round(f, digits=3)) for f in f_peaks], ", ")
+        Label(gl_left[0, 1:4], "$(prefix)nfft=$nfft   step=$step   $peak_hdr",
+              fontsize = 10, font = :bold, padding = (0, 0, 4, 0))
+        Label(gl_right[0, 1], "$(prefix)Nperiod=$n_pulses   ($n_win windows)",
+              fontsize = 10, font = :bold, padding = (0, 0, 4, 0))
+
+        y_hm = n_win > 1 ? start_pulses : [start_pulses[1] - 0.5, start_pulses[1] + 0.5]
+        y_lo = n_win > 1 ? start_pulses[1] : start_pulses[1] - 0.5
+        y_hi = n_win > 1 ? start_pulses[end] : start_pulses[1] + 0.5
+
+        # Left-Top-Left: Per-window peak amplitude trace
+        ax_trace = Axis(gl_left[1:4, 1], ylabel = "start period no.",
+                        xaxisposition = :top,
+                        xminorticksvisible = true, yminorticksvisible = true)
+        if n_win > 1
+            lines!(ax_trace, win_peak_trace, start_pulses, color = :blue, linewidth = 1.0)
+        else
+            scatter!(ax_trace, win_peak_trace, start_pulses, color = :blue, markersize = 5)
+        end
+        trace_lo = max(0.0, minimum(win_peak_trace) - 0.1)
+        xlims!(ax_trace, 1.05, trace_lo)
+        ylims!(ax_trace, y_lo, y_hi)
+
+        # Left-Top-Right: Time-varying LRFS heatmap
+        ax_slrfs = Axis(gl_left[1:4, 2:4],
+                        xaxisposition = :top, yticklabelsvisible = false,
+                        xminorticksvisible = true, yminorticksvisible = true)
+        vmax = max(darkness * maximum(lrfs_time), 1e-12)
+        heatmap!(ax_slrfs, freqs, y_hm, lrfs_time,
+                 colormap = cmap, colorrange = (0.0, vmax))
+        xlims!(ax_slrfs, 0.0, 0.5)
+        ylims!(ax_slrfs, y_lo, y_hi)
+
+        # Left-Bottom: Time-averaged LRFS spectrum
+        ax_avg = Axis(gl_left[5, 2:4], xlabel = "frequency (1/P)",
+                      xminorticksvisible = true, yminorticksvisible = true)
+        lines!(ax_avg, freqs, avg_spec, color = :red, linewidth = 1.4)
+        xlims!(ax_avg, 0.0, 0.5)
+        avg_lo = n_freq > 1 ? max(0.0, minimum(@view avg_spec[2:end]) - 0.05) : 0.0
+        ylims!(ax_avg, avg_lo, 1.08)
+
+        linkyaxes!(ax_trace, ax_slrfs)
+        linkxaxes!(ax_slrfs, ax_avg)
+        colgap!(gl_left, 0)
+        rowgap!(gl_left, 0)
+
+        # Right column: FFT Amp., FFT Phase, Average Profile
+        ax_amp = Axis(gl_right[1, 1], ylabel = "FFT Amp.",
+                      xticklabelsvisible = false,
+                      xminorticksvisible = true, yminorticksvisible = true)
+        ax_ph  = Axis(gl_right[2, 1], ylabel = "FFT Phase (deg)",
+                      xticklabelsvisible = false,
+                      xminorticksvisible = true, yminorticksvisible = true)
+        ax_prf = Axis(gl_right[3, 1], xlabel = "Pulse Longitude (deg)",
+                      xminorticksvisible = true, yminorticksvisible = true)
+
+        cloud_cols = [:red, :limegreen, :dodgerblue, :darkorange]
+        mean_mkrs  = [:circle, :rect, :utriangle, :diamond]
+        stride     = max(1, Int(mean_stride))
+        has_legend = false
+
+        for p in 1:n_pk
+            col = cloud_cols[mod1(p, length(cloud_cols))]
+            mkr = mean_mkrs[mod1(p, length(mean_mkrs))]
+
+            # Fine background scatter clouds so mean markers and overlap stay legible
+            if !isempty(amp_clouds_x[p])
+                scatter!(ax_amp, amp_clouds_x[p], amp_clouds_y[p],
+                         color = (col, 0.40), markersize = 2.0)
+            end
+            if !isempty(ph_clouds_x[p])
+                scatter!(ax_ph, ph_clouds_x[p], ph_clouds_y[p],
+                         color = (col, 0.45), markersize = 2.2,
+                         label = "Peak $p = $(round(f_peaks[p], digits=3)) cy/P")
+                has_legend = true
+            end
+
+            # Thinned window-averaged markers (every `stride` longitude bins)
+            mean_lons = Float64[]
+            mean_amps = Float64[]
+            mean_phs  = Float64[]
+            for b in 1:stride:n_bins
+                a_vals = filter(isfinite, @view amp_mat[p][:, b])
+                p_vals = filter(isfinite, @view ph_mat[p][:, b])
+                if length(a_vals) >= min_hits
+                    push!(mean_lons, lons[b])
+                    push!(mean_amps, mean(a_vals))
+                    push!(mean_phs,  length(p_vals) >= min_hits ? mean(p_vals) : NaN)
+                end
+            end
+
+            fill_col = (p == 1) ? :black : :transparent
+            msize    = (p == 1) ? 3.0 : 3.8
+
+            if !isempty(mean_lons)
+                scatter!(ax_amp, mean_lons, mean_amps,
+                         color = fill_col, marker = mkr, markersize = msize,
+                         strokecolor = :black, strokewidth = 0.7)
+                ph_ok = isfinite.(mean_phs)
+                if any(ph_ok)
+                    scatter!(ax_ph, mean_lons[ph_ok], mean_phs[ph_ok],
+                             color = fill_col, marker = mkr, markersize = msize,
+                             strokecolor = :black, strokewidth = 0.7)
+                end
+            end
+        end
+
+        has_legend && axislegend(ax_ph, position = :lt, framevisible = false,
+                                 labelsize = 9, patchsize = (10, 10))
+
+        lines!(ax_prf, lons, norm_prof, color = :black, linewidth = 1.4)
+        xlims!(ax_prf, lons[1], lons[end])
+        ylims!(ax_prf, -0.05, 1.08)
+
+        linkxaxes!(ax_amp, ax_ph, ax_prf)
+        rowgap!(gl_right, 0)
+        colsize!(fig.layout, 1, Relative(0.48))
+
+        if !isnothing(save_path)
+            save(save_path, fig)
+            println("Saved figure to $save_path")
+        end
+
+        screen = display(fig)
+        wait(screen)
+        return fig
+    end
 end # module end
