@@ -271,7 +271,7 @@ module NoName
         #psr = Pulsar("input/4.json")
         #psr = Pulsar("input/TEST.json")
         #psr = Pulsar("input/TEST_PSR_J1750-3503.json")
-        psr = Pulsar("input/model_lbc_PSR J1901−0906.json")
+        psr = Pulsar("input/model_testy_PSR J1901−0906.json")
         t0 = time()
 
         Lines.init_line_of_sight(psr, num=psr.nsfield.nlos)
@@ -350,7 +350,8 @@ module NoName
     function model_field()
         #psr = Pulsar("input/1.json")
         #psr = Pulsar("input/2.json")
-        psr = Pulsar("input/3.json")
+        #psr = Pulsar("input/3.json")
+        psr = Pulsar("input/model_testy_PSR J1901−0906.json")
 
         Lines.init_line_of_sight(psr, num=psr.nsfield.nlos)
         Lines.calculate_line_of_sight(psr)
