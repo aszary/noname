@@ -693,10 +693,70 @@ module Sparks
                 # full grid for potential calculation
                 Sparks.create_grid!(psr) 
                 # potential at the polar cap
-                Sparks.calculate_potential_sparks!(psr) 
+                Sparks.calculate_potential_sparks!(psr)
             end
         end
 
+    end
+
+
+    """
+    Analytic drift velocities of sparks (replaces create_grids! + calculate_potentials!).
+
+    The potential V = Σ_k v(|p - p_k|) with v = log(r) has an analytic gradient. Points are
+    constrained to the stellar surface, z = sqrt(R² - x² - y²), so the derivative along x is
+        ∂/∂x log|p - p_k| = ((x - x_k) + (z - z_k) * ∂z/∂x) / |p - p_k|²,   ∂z/∂x = -x/z
+    (analogously for y). The spark's own term is skipped (k ≠ i).
+
+    # Arguments
+    - scale: E = -scale * ∇V. The default 0.1 equals the old small-grid spacing (prec), because
+      numpy_gradient_2d returned the gradient per grid index, not per metre. This keeps
+      `speedup` values comparable with simulate_sparks_mc.
+    """
+    function sparks_velocities_analytic(psr; scale=0.1)
+        sp = psr.sparks
+        n = length(sp)
+        vel = Vector{Vector{Float64}}(undef, n)
+        for i in 1:n
+            x, y, z = sp[i]
+            dzdx = -x / z
+            dzdy = -y / z
+            gx = 0.0
+            gy = 0.0
+            for k in 1:n
+                k == i && continue
+                dx = x - sp[k][1]
+                dy = y - sp[k][2]
+                dz = z - sp[k][3]
+                d2 = dx^2 + dy^2 + dz^2
+                gx += (dx + dz * dzdx) / d2
+                gy += (dy + dz * dzdy) / d2
+            end
+            E = [-scale * gx, -scale * gy, 0.0]
+            B = Field.bd(x, y, psr)
+            v = cross(E, B)
+            vel[i] = [v[1], v[2]]
+        end
+        psr.sparks_velocity = vel
+        return vel
+    end
+
+
+    """
+    MC model sparks simulation with analytic drift velocities (no small grids, no finite
+    differences). Full-grid potential is still calculated every `save_every` steps for plotting.
+    """
+    function simulate_sparks_mc2(psr; n_steps=1000, save_every=10, speedup=10, scale=0.1)
+        for i in 1:n_steps
+            sparks_velocities_analytic(psr; scale=scale)
+            if i % save_every == 0
+                push!(psr.sparks_locations, deepcopy(psr.sparks))
+                println("\n--- Simulation step $i/$n_steps ---")
+                Sparks.create_grid!(psr)
+                Sparks.calculate_potential_sparks!(psr)
+            end
+            Sparks.step(psr; speedup=speedup)
+        end
     end
 
     """

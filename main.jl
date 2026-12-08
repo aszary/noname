@@ -70,7 +70,8 @@ module NoName
         #Sparks.init_sparks3!(psr ;num=30, rfmax=0.7)
 
         #Sparks.generate_potentials # TODO
-        Sparks.simulate_sparks_mc(psr;n_steps=5000)
+        #Sparks.simulate_sparks_mc(psr;n_steps=10000, save_every=10, speedup=100)
+        Sparks.simulate_sparks_mc2(psr;n_steps=10000, save_every=10, speedup=100)
         Plot.steps2D(psr)
     end
 
@@ -221,10 +222,10 @@ module NoName
 
         #full_grid()
         #small_grids()
-        #full_plus_smallgrids()
+        full_plus_smallgrids()
 
         #generate_signal_dipole()
-        generate_signal()
+        #generate_signal()
 
         #model_field()
 
