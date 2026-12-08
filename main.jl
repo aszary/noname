@@ -140,7 +140,7 @@ module NoName
             error("Unknown spark init method: $(si.method). Use \"ellipse\", \"dipolar\", \"dipolar2\", or \"none\".")
         end
         if sc.model == "mc"
-            Sparks.simulate_sparks_mc(psr; n_steps=sc.mc.n_steps, save_every=sc.mc.save_every, speedup=sc.mc.speedup)
+            Sparks.simulate_sparks_mc2(psr; n_steps=sc.mc.n_steps, save_every=sc.mc.save_every, speedup=sc.mc.speedup, full_grid=false)
         elseif sc.model == "solidbody"
             Sparks.simulate_sparks_solidbody(psr)
         elseif sc.model == "lbc"

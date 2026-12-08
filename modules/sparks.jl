@@ -131,6 +131,21 @@ module Sparks
 
 
     """
+    E×B drift velocity at surface point (x, y): v = E×B / B².
+
+    Multiplied by |B_pole|² (= 4 for the normalised dipole, |B| = 2 at the pole) so that the
+    speed at the pole is identical to the old v = E×B. Existing `speedup` values (e.g. in the
+    JSON configs) therefore keep their calibration; only the spatial dependence becomes correct.
+    """
+    const B_POLE2 = 4.0
+
+    function drift_velocity(E, x, y, psr)
+        B = Field.bd(x, y, psr)
+        return cross(E, B) .* (B_POLE2 / dot(B, B))
+    end
+
+
+    """
     Calculates electric potential, electric field and drift velocity for sparks locations in psr.sparks ..
     """
     function calculate_potential_sparks!(psr)
@@ -194,11 +209,8 @@ module Sparks
         vdy = Array{Float64}(undef, grid_size, grid_size)
         for i in 1:grid_size
             for j in 1:grid_size
-                B = Field.bd(gr[1][i], gr[1][j], psr) #* 10 # * X to have longer arrows!
                 E = [ex[i, j], ey[i, j], 0]
-                #println(B)
-                #println(E)
-                v = cross(E, B)
+                v = drift_velocity(E, gr[1][i], gr[2][j], psr)
                 vdx[i, j] = v[1]
                 vdy[i, j] = v[2]
             end
@@ -300,11 +312,8 @@ module Sparks
         vdy = Array{Float64}(undef, grid_size, grid_size)
         for i in 1:grid_size
             for j in 1:grid_size
-                B = Field.bd(gr[1][i], gr[1][j], psr) #* 10 # * X to have longer arrows!
                 E = [ex[i, j], ey[i, j], 0]
-                #println(B)
-                #println(E)
-                v = cross(E, B)
+                v = drift_velocity(E, gr[1][i], gr[2][j], psr)
                 vdx[i, j] = v[1]
                 vdy[i, j] = v[2]
             end
@@ -632,12 +641,8 @@ module Sparks
             vdy = Array{Float64}(undef, grid_size, grid_size)
             for i in 1:grid_size
                 for j in 1:grid_size
-                    B = Field.bd(gr[1][i], gr[1][j], psr)
                     E = [ex[i, j], ey[i, j], 0]
-                    #println("B $B") ~ 2
-                    #println("E $E") < 1
-                    # TODO v ~ 0.5 needs action? 
-                    v = cross(E, B)
+                    v = drift_velocity(E, gr[1][i], gr[2][j], psr)
                     #println(norm(v))
                     vdx[i, j] = v[1]
                     vdy[i, j] = v[2]
@@ -714,7 +719,17 @@ module Sparks
       `speedup` values comparable with simulate_sparks_mc.
     """
     function sparks_velocities_analytic(psr; scale=0.1)
-        sp = psr.sparks
+        vel = velocities_at(psr.sparks, psr; scale=scale)
+        psr.sparks_velocity = vel
+        return vel
+    end
+
+
+    """
+    Analytic drift velocities [vx, vy] for spark positions `sp` (does not modify psr).
+    See sparks_velocities_analytic for the formula.
+    """
+    function velocities_at(sp, psr; scale=0.1)
         n = length(sp)
         vel = Vector{Vector{Float64}}(undef, n)
         for i in 1:n
@@ -733,30 +748,106 @@ module Sparks
                 gy += (dy + dz * dzdy) / d2
             end
             E = [-scale * gx, -scale * gy, 0.0]
-            B = Field.bd(x, y, psr)
-            v = cross(E, B)
+            v = drift_velocity(E, x, y, psr)
             vel[i] = [v[1], v[2]]
         end
-        psr.sparks_velocity = vel
         return vel
+    end
+
+
+    """
+    Positions sp + h * vel, put back onto the stellar surface (z = sqrt(R² - x² - y²)).
+    """
+    function displaced(sp, vel, h, psr)
+        out = Vector{Vector{Float64}}(undef, length(sp))
+        for i in eachindex(sp)
+            x = sp[i][1] + h * vel[i][1]
+            y = sp[i][2] + h * vel[i][2]
+            out[i] = [x, y, sqrt(psr.r^2 - x^2 - y^2)]
+        end
+        return out
+    end
+
+
+    """
+    One classical Runge-Kutta (RK4) step of length h = speedup for all sparks (in place).
+    The intermediate stages use the analytic velocities of the displaced positions.
+    """
+    function step_rk4!(psr; speedup=1, scale=0.1)
+        sp = psr.sparks
+        h = speedup
+        k1 = velocities_at(sp, psr; scale=scale)
+        k2 = velocities_at(displaced(sp, k1, h / 2, psr), psr; scale=scale)
+        k3 = velocities_at(displaced(sp, k2, h / 2, psr), psr; scale=scale)
+        k4 = velocities_at(displaced(sp, k3, h, psr), psr; scale=scale)
+        vel = [(k1[i] .+ 2 .* k2[i] .+ 2 .* k3[i] .+ k4[i]) ./ 6 for i in eachindex(sp)]
+        new = displaced(sp, vel, h, psr)
+        for i in eachindex(sp)
+            sp[i] .= new[i] # keep the same vectors (in place)
+        end
+        psr.sparks_velocity = k1
+    end
+
+
+    """
+    Diagnostics of the spark system (point-vortex invariants):
+    - R2 = Σ_k (x_k² + y_k²)              (angular impulse, conserved for identical vortices)
+    - H  = Σ_{i<j} log|p_i - p_j|         (interaction energy, conserved)
+    - rmax = max_k sqrt(x_k² + y_k²) / r_pc
+    Both R2 and H are exact invariants of the planar log-potential E×B drift, so their growth
+    is a measure of the integrator error (small deviations also come from surface curvature
+    and the B(x, y) dependence).
+    """
+    function sparks_invariants(psr)
+        sp = psr.sparks
+        n = length(sp)
+        R2 = sum(s[1]^2 + s[2]^2 for s in sp)
+        H = 0.0
+        for i in 1:n-1, j in i+1:n
+            H += log(norm(sp[i] - sp[j]))
+        end
+        rmax = maximum(sqrt(s[1]^2 + s[2]^2) for s in sp) / psr.r_pc
+        return (R2=R2, H=H, rmax=rmax)
     end
 
 
     """
     MC model sparks simulation with analytic drift velocities (no small grids, no finite
     differences). Full-grid potential is still calculated every `save_every` steps for plotting.
+
+    # Arguments
+    - integrator: :rk4 (default) or :euler (old Sparks.step, for comparison)
+    - full_grid: calculate the full-grid potential at save steps (needed by Plot.steps2D)
+
+    Returns the diagnostics history (vectors of step, R2, H, rmax) recorded every `save_every` steps.
     """
-    function simulate_sparks_mc2(psr; n_steps=1000, save_every=10, speedup=10, scale=0.1)
+    function simulate_sparks_mc2(psr; n_steps=1000, save_every=10, speedup=10, scale=0.1,
+                                 integrator=:rk4, full_grid=true)
+        inv0 = sparks_invariants(psr)
+        hist = (step=Int[0], R2=Float64[inv0.R2], H=Float64[inv0.H], rmax=Float64[inv0.rmax])
         for i in 1:n_steps
-            sparks_velocities_analytic(psr; scale=scale)
             if i % save_every == 0
                 push!(psr.sparks_locations, deepcopy(psr.sparks))
-                println("\n--- Simulation step $i/$n_steps ---")
-                Sparks.create_grid!(psr)
-                Sparks.calculate_potential_sparks!(psr)
+                inv = sparks_invariants(psr)
+                push!(hist.step, i); push!(hist.R2, inv.R2); push!(hist.H, inv.H); push!(hist.rmax, inv.rmax)
+                dR2 = (inv.R2 - inv0.R2) / inv0.R2
+                dH = (inv.H - inv0.H) / abs(inv0.H)
+                println("--- step $i/$n_steps  ΔR2/R2=$(round(dR2, sigdigits=3))  ΔH/|H|=$(round(dH, sigdigits=3))  rmax/r_pc=$(round(inv.rmax, digits=3))")
+                if full_grid
+                    Sparks.create_grid!(psr)
+                    Sparks.calculate_potential_sparks!(psr)
+                end
             end
-            Sparks.step(psr; speedup=speedup)
+            if integrator == :rk4
+                step_rk4!(psr; speedup=speedup, scale=scale)
+            elseif integrator == :euler
+                sparks_velocities_analytic(psr; scale=scale)
+                Sparks.step(psr; speedup=speedup)
+            else
+                error("Unknown integrator: $integrator. Use :rk4 or :euler.")
+            end
         end
+        return hist
     end
 
     """

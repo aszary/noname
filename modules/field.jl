@@ -150,10 +150,15 @@ module Field
     function bd(x, y, psr)
         d = sqrt(x ^ 2 + y ^ 2)
         theta = asin(d / psr.r)
-        bd_sph = dipole(1, theta)
-        #println(dipole(1, 0))
-        bd = Functions.spherical2cartesian(bd_sph)
-        return bd
+        phi = atan(y, x)
+        b_r, b_theta, _ = dipole(1, theta)
+        # field components (B_r, B_θ) -> Cartesian: B = B_r r̂ + B_θ θ̂
+        # (spherical2cartesian is for point coordinates, not for vector components)
+        st, ct = sin(theta), cos(theta)
+        sp, cp = sin(phi), cos(phi)
+        r_hat = [st * cp, st * sp, ct]
+        theta_hat = [ct * cp, ct * sp, -st]
+        return b_r .* r_hat .+ b_theta .* theta_hat
     end
 
 
