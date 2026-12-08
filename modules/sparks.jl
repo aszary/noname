@@ -148,12 +148,14 @@ module Sparks
     """
     Calculates electric potential, electric field and drift velocity for sparks locations in psr.sparks ..
     """
-    function calculate_potential_sparks!(psr)
-        
+    function calculate_potential_sparks!(psr; bnd=nothing)
+
         gr = psr.grid
         grid_size = size(gr[1])[1]
         sp = psr.sparks
         spark_num = size(sp)[1]
+        # auxiliary boundary charges (equipotential cap edge), see cap_boundary
+        sigma = isnothing(bnd) ? nothing : boundary_charges(sp, bnd)
 
         vs = Array{Float64}(undef, grid_size, grid_size)
 
@@ -174,6 +176,12 @@ module Sparks
                         if dist != 0
                             vv += v(dist)
                         end
+                    end
+                end
+                if !isnothing(sigma) && gr[3][i, j] != 0
+                    p = [gr[1][i], gr[2][j], gr[3][i, j]]
+                    for (kq, q) in enumerate(bnd.q)
+                        vv += sigma[kq] * log(norm(p - q))
                     end
                 end
                 if gr[3][i, j] != 0
@@ -718,19 +726,64 @@ module Sparks
       numpy_gradient_2d returned the gradient per grid index, not per metre. This keeps
       `speedup` values comparable with simulate_sparks_mc.
     """
-    function sparks_velocities_analytic(psr; scale=0.1)
-        vel = velocities_at(psr.sparks, psr; scale=scale)
+    function sparks_velocities_analytic(psr; scale=0.1, bnd=nothing)
+        vel = velocities_at(psr.sparks, psr; scale=scale, bnd=bnd)
         psr.sparks_velocity = vel
         return vel
     end
 
 
     """
-    Analytic drift velocities [vx, vy] for spark positions `sp` (does not modify psr).
-    See sparks_velocities_analytic for the formula.
+    Equipotential polar cap boundary (method of fundamental solutions).
+
+    Collocation points `c` are the cap boundary points from psr.pc (dipole: calculate_polarcaps!,
+    anomalies: footpoints of the open lines). Auxiliary charges `q` sit outside the cap, on the
+    boundary scaled by `factor` about the cap centre (works for star-shaped caps). Their strengths
+    σ are chosen so that V = Σ_k log|c - p_k| + Σ_j σ_j log|c - q_j| = 0 at every collocation
+    point. A depends only on the cap shape, so its pseudo-inverse P is computed once and each
+    step costs σ = -P * b.
+
+    Returns (c, q, P).
     """
-    function velocities_at(sp, psr; scale=0.1)
+    function cap_boundary(psr; factor=1.5, nmax=200, rtol=1e-12)
+        pc = [[psr.pc[1][i], psr.pc[2][i], psr.pc[3][i]] for i in eachindex(psr.pc[1])]
+        # drop duplicated points (e.g. phi = 0 and 2π in calculate_polarcaps!)
+        pts = Vector{Vector{Float64}}()
+        for p in pc
+            all(norm(p - u) > 1e-6 for u in pts) && push!(pts, p)
+        end
+        if length(pts) > nmax
+            pts = pts[round.(Int, range(1, length(pts), length=nmax))]
+        end
+        c3 = sum(pts) / length(pts)
+        c3 = c3 / norm(c3) * psr.r
+        q = map(pts) do p
+            s = c3 + factor * (p - c3)
+            s / norm(s) * psr.r # back onto the stellar surface
+        end
+        A = [log(norm(c - qj)) for c in pts, qj in q]
+        P = pinv(A; rtol=rtol)
+        return (c=pts, q=q, P=P)
+    end
+
+
+    """
+    Strengths of the auxiliary boundary charges for spark positions `sp` (V = 0 on the cap edge).
+    """
+    function boundary_charges(sp, bnd)
+        b = [sum(log(norm(c - p)) for p in sp) for c in bnd.c]
+        return -(bnd.P * b)
+    end
+
+
+    """
+    Analytic drift velocities [vx, vy] for spark positions `sp` (does not modify psr).
+    See sparks_velocities_analytic for the formula. With `bnd` (from cap_boundary) the cap edge
+    is an equipotential, so sparks drift along it instead of crossing it.
+    """
+    function velocities_at(sp, psr; scale=0.1, bnd=nothing)
         n = length(sp)
+        sigma = isnothing(bnd) ? nothing : boundary_charges(sp, bnd)
         vel = Vector{Vector{Float64}}(undef, n)
         for i in 1:n
             x, y, z = sp[i]
@@ -746,6 +799,17 @@ module Sparks
                 d2 = dx^2 + dy^2 + dz^2
                 gx += (dx + dz * dzdx) / d2
                 gy += (dy + dz * dzdy) / d2
+            end
+            # auxiliary boundary charges (equipotential cap edge)
+            if !isnothing(sigma)
+                for (j, q) in enumerate(bnd.q)
+                    dx = x - q[1]
+                    dy = y - q[2]
+                    dz = z - q[3]
+                    d2 = dx^2 + dy^2 + dz^2
+                    gx += sigma[j] * (dx + dz * dzdx) / d2
+                    gy += sigma[j] * (dy + dz * dzdy) / d2
+                end
             end
             E = [-scale * gx, -scale * gy, 0.0]
             v = drift_velocity(E, x, y, psr)
@@ -773,13 +837,13 @@ module Sparks
     One classical Runge-Kutta (RK4) step of length h = speedup for all sparks (in place).
     The intermediate stages use the analytic velocities of the displaced positions.
     """
-    function step_rk4!(psr; speedup=1, scale=0.1)
+    function step_rk4!(psr; speedup=1, scale=0.1, bnd=nothing)
         sp = psr.sparks
         h = speedup
-        k1 = velocities_at(sp, psr; scale=scale)
-        k2 = velocities_at(displaced(sp, k1, h / 2, psr), psr; scale=scale)
-        k3 = velocities_at(displaced(sp, k2, h / 2, psr), psr; scale=scale)
-        k4 = velocities_at(displaced(sp, k3, h, psr), psr; scale=scale)
+        k1 = velocities_at(sp, psr; scale=scale, bnd=bnd)
+        k2 = velocities_at(displaced(sp, k1, h / 2, psr), psr; scale=scale, bnd=bnd)
+        k3 = velocities_at(displaced(sp, k2, h / 2, psr), psr; scale=scale, bnd=bnd)
+        k4 = velocities_at(displaced(sp, k3, h, psr), psr; scale=scale, bnd=bnd)
         vel = [(k1[i] .+ 2 .* k2[i] .+ 2 .* k3[i] .+ k4[i]) ./ 6 for i in eachindex(sp)]
         new = displaced(sp, vel, h, psr)
         for i in eachindex(sp)
@@ -818,11 +882,19 @@ module Sparks
     # Arguments
     - integrator: :rk4 (default) or :euler (old Sparks.step, for comparison)
     - full_grid: calculate the full-grid potential at save steps (needed by Plot.steps2D)
+    - boundary: equipotential cap edge (V = 0 on psr.pc, see cap_boundary). Without it the
+      log potential knows nothing about the cap shape and, on an elliptical cap, the whole spark
+      pattern rotates rigidly and leaves the cap along the minor axis.
+    - boundary_factor: distance of the auxiliary charges, as a scale of the cap about its centre
+
+    Note: R2 and H are invariants only without the boundary (the images break them), so with
+    boundary=true watch rmax / the plot instead.
 
     Returns the diagnostics history (vectors of step, R2, H, rmax) recorded every `save_every` steps.
     """
     function simulate_sparks_mc2(psr; n_steps=1000, save_every=10, speedup=10, scale=0.1,
-                                 integrator=:rk4, full_grid=true)
+                                 integrator=:rk4, full_grid=true, boundary=true, boundary_factor=1.5)
+        bnd = boundary ? cap_boundary(psr; factor=boundary_factor) : nothing
         inv0 = sparks_invariants(psr)
         hist = (step=Int[0], R2=Float64[inv0.R2], H=Float64[inv0.H], rmax=Float64[inv0.rmax])
         for i in 1:n_steps
@@ -835,13 +907,13 @@ module Sparks
                 println("--- step $i/$n_steps  ΔR2/R2=$(round(dR2, sigdigits=3))  ΔH/|H|=$(round(dH, sigdigits=3))  rmax/r_pc=$(round(inv.rmax, digits=3))")
                 if full_grid
                     Sparks.create_grid!(psr)
-                    Sparks.calculate_potential_sparks!(psr)
+                    Sparks.calculate_potential_sparks!(psr; bnd=bnd)
                 end
             end
             if integrator == :rk4
-                step_rk4!(psr; speedup=speedup, scale=scale)
+                step_rk4!(psr; speedup=speedup, scale=scale, bnd=bnd)
             elseif integrator == :euler
-                sparks_velocities_analytic(psr; scale=scale)
+                sparks_velocities_analytic(psr; scale=scale, bnd=bnd)
                 Sparks.step(psr; speedup=speedup)
             else
                 error("Unknown integrator: $integrator. Use :rk4 or :euler.")

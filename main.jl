@@ -170,18 +170,18 @@ module NoName
         Signal.generate_pulses(psr)
 
 
-        #Plot.signal(psr)
-        #Plot.pulses(psr, number=psr.npulse)
+        Plot.signal(psr)
+        Plot.pulses(psr, number=psr.npulse)
         #Plot.pulses0(psr)
         #Plot.pulses1(psr)
         #Plot.average_stokes(psr)
         #Plot.polarization_vector_study(psr)
         #Plot.lrfs(psr, darkness=0.3)
 
-        #Plot.lrfs2(psr, darkness=0.3, n_peaks=3, min_df=0.02, phase_thresh=0.05)
+        #Plot.lrfs2(psr, darkness=0.3, n_peaks=2, min_df=0.02, phase_thresh=0.05)
 
         #Manual — ignores n_peaks/min_df and plots the exact frequencies you list (Standard FFT)
-        Plot.lrfs2(psr, darkness=0.3, peak_freqs=[0.05, 0.1])
+        Plot.lrfs2(psr, darkness=0.3, peak_freqs=[0.037, 0.0508])
 
 
         #Automatic — relies on the built-in defaults min_df=0.02 and phase_thresh=0.05 (Flipped — matches PSRSALSA)
@@ -222,10 +222,10 @@ module NoName
 
         #full_grid()
         #small_grids()
-        full_plus_smallgrids()
+        #full_plus_smallgrids()
 
         #generate_signal_dipole()
-        #generate_signal()
+        generate_signal()
 
         #model_field()
 
