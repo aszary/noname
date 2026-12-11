@@ -4,6 +4,7 @@ module LBC
 using GLMakie
 using LinearAlgebra
 
+
 # -----------------------------------------------------------------------------
 # coortrans — 2-D coordinate rotation by angle θ (inverse / transpose matrix)
 #
@@ -199,6 +200,248 @@ function sparkconfig(th_sprk_u, th_sprk_d, N_up, N_dn, theta_sp,
 end
 
 
+struct LBCSpark
+    ang::Float64    # current angular position on track [rad]
+    h::Float64      # native spark semi-major axis [m]
+    th_sp::Float64  # native angular spacing 2π / N_s [rad]
+end
+
+function ring_geometry(a_cap::Float64, b_cap::Float64, h::Float64, ring::Int)
+    a_o = a_cap - 2.0 * (ring - 1) * h
+    a_i = a_o - 2.0 * h
+    b_o = b_cap * (a_o / a_cap)
+    b_i = b_cap * (a_i / a_cap)
+    a_sprk = h
+    b_sprk = h * b_cap / a_cap
+    N_s = max(1, floor(Int, 0.75 * (a_o * b_o - a_i * b_i) / (a_sprk * b_sprk)))
+    return 0.5 * (a_o + a_i), 0.5 * (b_o + b_i), 2π / N_s, N_s
+end
+
+function sparkconfig_conveyor(up_tracks, dn_tracks, cur_h, cur_h_drft,
+                              a_cap, b_cap, th_cap, co_angl,
+                              x_cent, y_cent, N_trk)
+    spark_x    = Float64[]
+    spark_y    = Float64[]
+    spark_size = Float64[]
+
+    for ring in 1:N_trk
+        up = up_tracks[ring]
+        dn = dn_tracks[ring]
+
+        # Upper half-ring (angles decrease from π - co_angl toward -co_angl)
+        for sp in up
+            a_trk = a_cap - (2 * ring - 1) * sp.h
+            b_trk = b_cap * (a_trk / a_cap)
+            xi = a_trk * cos(sp.ang - th_cap)
+            yi = b_trk * sin(sp.ang - th_cap)
+            xs, ys = coortrans(xi, yi, -th_cap)
+            xs += x_cent;  ys += y_cent
+            a_s = sp.h
+
+            if π - co_angl - sp.ang <= sp.th_sp / 2
+                half_gap = 0.5 * (π - co_angl - sp.ang) + sp.th_sp / 4
+                a_s      = a_trk * sin(half_gap)
+                trk_a    = a_trk + sp.h - a_s
+                xi = trk_a * cos(π - co_angl - half_gap - th_cap)
+                yi = trk_a * b_trk / a_trk * sin(π - co_angl - half_gap - th_cap)
+                xs, ys = coortrans(xi, yi, -th_cap)
+                xs += x_cent;  ys += y_cent
+            end
+
+            if sp.ang <= sp.th_sp / 2 - co_angl
+                half_gap = 0.5 * (sp.ang + sp.th_sp / 2 + co_angl)
+                a_s      = a_trk * sin(half_gap)
+                trk_a    = a_trk + sp.h - a_s
+                xi = trk_a * cos(half_gap - th_cap - co_angl)
+                yi = trk_a * b_trk / a_trk * sin(half_gap - th_cap - co_angl)
+                xs, ys = coortrans(xi, yi, -th_cap)
+                xs += x_cent;  ys += y_cent
+            end
+
+            if a_s > 0.0
+                push!(spark_x, xs);  push!(spark_y, ys);  push!(spark_size, a_s)
+            end
+        end
+
+        # Lower half-ring (angles increase from π - co_angl toward 2π - co_angl)
+        for sp in dn
+            a_trk = a_cap - (2 * ring - 1) * sp.h
+            b_trk = b_cap * (a_trk / a_cap)
+            xi = a_trk * cos(sp.ang - th_cap)
+            yi = b_trk * sin(sp.ang - th_cap)
+            xs, ys = coortrans(xi, yi, -th_cap)
+            xs += x_cent;  ys += y_cent
+            a_s = sp.h
+
+            if sp.ang - π + co_angl <= sp.th_sp / 2
+                half_gap = 0.5 * (sp.ang - π + co_angl) + sp.th_sp / 4
+                a_s      = a_trk * sin(half_gap)
+                trk_a    = a_trk + sp.h - a_s
+                xi = trk_a * cos(π - co_angl + half_gap - th_cap)
+                yi = trk_a * b_trk / a_trk * sin(π - co_angl + half_gap - th_cap)
+                xs, ys = coortrans(xi, yi, -th_cap)
+                xs += x_cent;  ys += y_cent
+            end
+
+            if 2π - sp.ang - co_angl <= sp.th_sp / 2
+                half_gap = 0.5 * (2π - sp.ang - co_angl) + sp.th_sp / 4
+                a_s      = a_trk * sin(half_gap)
+                trk_a    = a_trk + sp.h - a_s
+                xi = trk_a * cos(2π - half_gap - th_cap - co_angl)
+                yi = trk_a * b_trk / a_trk * sin(2π - half_gap - th_cap - co_angl)
+                xs, ys = coortrans(xi, yi, -th_cap)
+                xs += x_cent;  ys += y_cent
+            end
+
+            if a_s > 0.0
+                push!(spark_x, xs);  push!(spark_y, ys);  push!(spark_size, a_s)
+            end
+        end
+
+        # Bridging spark at the leading junction (θ = π - co_angl)
+        if !isempty(up) && !isempty(dn)
+            u1, d1 = up[1], dn[1]
+            gap_lead   = d1.ang - u1.ang
+            th_sp_lead = 0.5 * (u1.th_sp + d1.th_sp)
+            if gap_lead >= th_sp_lead
+                h_lead = 0.5 * (u1.h + d1.h)
+                a_trk  = a_cap - (2 * ring - 1) * h_lead
+                b_trk  = b_cap * (a_trk / a_cap)
+                a_s    = min(cur_h, 0.5 * (2.0 * a_trk * sin(0.5 * gap_lead) - 2.0 * h_lead))
+                if a_s > 0.0
+                    e_trk = a_trk + h_lead - a_s
+                    xi = e_trk * cos(π - th_cap - co_angl)
+                    yi = e_trk * b_trk / a_trk * sin(π - th_cap - co_angl)
+                    xs, ys = coortrans(xi, yi, -th_cap)
+                    push!(spark_x, xs + x_cent);  push!(spark_y, ys + y_cent);  push!(spark_size, a_s)
+                end
+            end
+
+            # Bridging spark at the trailing junction (θ = 2π - co_angl)
+            ul, dl = up[end], dn[end]
+            gap_sum   = ul.ang + (2π - dl.ang)
+            th_sp_end = 0.5 * (ul.th_sp + dl.th_sp)
+            if th_sp_end <= gap_sum <= 2.0 * th_sp_end
+                h_end = 0.5 * (ul.h + dl.h)
+                a_trk = a_cap - (2 * ring - 1) * h_end
+                b_trk = b_cap * (a_trk / a_cap)
+                a_s   = 0.5 * (2.0 * a_trk * sin(0.5 * gap_sum) - 2.0 * h_end)
+                if a_s > 0.0
+                    e_trk = a_trk + h_end - a_s
+                    xi = e_trk * cos(2π - th_cap - co_angl)
+                    yi = e_trk * b_trk / a_trk * sin(2π - th_cap - co_angl)
+                    xs, ys = coortrans(xi, yi, -th_cap)
+                    push!(spark_x, xs + x_cent);  push!(spark_y, ys + y_cent);  push!(spark_size, a_s)
+                end
+            end
+        end
+    end
+
+    # Central core spark (skipped automatically when <= 0, e.g. at aliased P3 < 2)
+    core_size = a_cap - N_trk * 2.0 * cur_h - 1.5 * cur_h_drft
+    if core_size > 0.0
+        push!(spark_x, x_cent);  push!(spark_y, y_cent);  push!(spark_size, core_size)
+    end
+
+    return spark_x, spark_y, spark_size
+end
+
+
+function generate_sparks(psr, ef; th_cap=30.0, a_cap=15.0, b_cap=5.0, co_angl=45.0,
+                         h_sprk=2.6, h_drft=0.1, n_steps=100)
+
+    th_cap  = deg2rad(th_cap)
+    co_angl = deg2rad(co_angl)
+    a_cap   = Float64(a_cap)
+    b_cap   = Float64(b_cap)
+
+    x_cent = sqrt((a_cap * cos(th_cap))^2 + (b_cap * sin(th_cap))^2)
+    y_cent = sqrt((a_cap * sin(th_cap))^2 + (b_cap * cos(th_cap))^2)
+
+    h0    = isa(h_sprk, AbstractArray) ? Float64(h_sprk[1])   : Float64(h_sprk)
+    h_max = isa(h_sprk, AbstractArray) ? maximum(Float64.(h_sprk)) : Float64(h_sprk)
+    N_trk = max(1, floor(Int, a_cap / (2.0 * h_max)))
+
+    up_tracks = [LBCSpark[] for _ in 1:N_trk]
+    dn_tracks = [LBCSpark[] for _ in 1:N_trk]
+
+    # Initialise tracks identically to original LBC
+    for ring in 1:N_trk
+        _, _, th0, _ = ring_geometry(a_cap, b_cap, h0, ring)
+        ang = π - th0 / 2.0 - co_angl
+        while ang >= -co_angl
+            push!(up_tracks[ring], LBCSpark(ang, h0, th0))
+            ang -= th0
+        end
+        ang = π + th0 / 2.0 - co_angl
+        while ang <= 2π - co_angl
+            push!(dn_tracks[ring], LBCSpark(ang, h0, th0))
+            ang += th0
+        end
+    end
+
+    positions = Vector{Vector{Vector{Float64}}}()
+    sizes     = Vector{Vector{Float64}}()
+
+    for step in 1:n_steps
+        cur_h      = isa(h_sprk, AbstractArray) ? Float64(h_sprk[mod1(step, length(h_sprk))]) : Float64(h_sprk)
+        cur_h_drft = isa(h_drft, AbstractArray) ? Float64(h_drft[mod1(step, length(h_drft))]) : Float64(h_drft)
+
+        mean_outer_radius = a_cap - cur_h
+        del_theta_drift   = cur_h_drft / mean_outer_radius
+
+        for ring in 1:N_trk
+            _, _, cur_th_sp, _ = ring_geometry(a_cap, b_cap, cur_h, ring)
+
+            # Advance upper track smoothly and spawn new sparks at the birth boundary
+            up = up_tracks[ring]
+            for k in eachindex(up)
+                up[k] = LBCSpark(up[k].ang - del_theta_drift, up[k].h, up[k].th_sp)
+            end
+            filter!(sp -> sp.ang >= -co_angl, up)
+            if isempty(up)
+                push!(up, LBCSpark(π - cur_th_sp / 2.0 - co_angl, cur_h, cur_th_sp))
+            else
+                while (π - co_angl) - up[1].ang > 0.5 * (up[1].th_sp + cur_th_sp)
+                    new_ang = up[1].ang + 0.5 * (up[1].th_sp + cur_th_sp)
+                    pushfirst!(up, LBCSpark(new_ang, cur_h, cur_th_sp))
+                end
+            end
+
+            # Advance lower track smoothly and spawn new sparks at the birth boundary
+            dn = dn_tracks[ring]
+            for k in eachindex(dn)
+                dn[k] = LBCSpark(dn[k].ang + del_theta_drift, dn[k].h, dn[k].th_sp)
+            end
+            filter!(sp -> sp.ang <= 2π - co_angl, dn)
+            if isempty(dn)
+                push!(dn, LBCSpark(π + cur_th_sp / 2.0 - co_angl, cur_h, cur_th_sp))
+            else
+                while dn[1].ang - (π - co_angl) > 0.5 * (dn[1].th_sp + cur_th_sp)
+                    new_ang = dn[1].ang - 0.5 * (dn[1].th_sp + cur_th_sp)
+                    pushfirst!(dn, LBCSpark(new_ang, cur_h, cur_th_sp))
+                end
+            end
+        end
+
+        sx, sy, ss = sparkconfig_conveyor(up_tracks, dn_tracks, cur_h, cur_h_drft,
+                                          a_cap, b_cap, th_cap, co_angl,
+                                          x_cent, y_cent, N_trk)
+
+        sparks_3d = Vector{Vector{Float64}}()
+        for i in eachindex(sx)
+            dx = ef.center_local[1] + sx[i] - x_cent
+            dy = ef.center_local[2] + sy[i] - y_cent
+            p  = ef.centroid + dx * ef.x_hat + dy * ef.y_hat
+            push!(sparks_3d, p / norm(p) * psr.r)
+        end
+        push!(positions, sparks_3d)
+        push!(sizes, ss)
+    end
+
+    return positions, sizes
+end
+
 
 
 # -----------------------------------------------------------------------------
@@ -211,7 +454,7 @@ end
 #   positions  : Vector of (spark_x, spark_y) tuples
 #   sizes      : Vector of spark_size arrays
 # -----------------------------------------------------------------------------
-function generate_sparks(psr, ef; th_cap=30.0, a_cap=15.0, b_cap=5.0, co_angl=45.0,
+function generate_sparks2(psr, ef; th_cap=30.0, a_cap=15.0, b_cap=5.0, co_angl=45.0,
                           h_sprk=2.6, h_drft=0.1, n_steps=100)
 
     th_cap  = deg2rad(th_cap)

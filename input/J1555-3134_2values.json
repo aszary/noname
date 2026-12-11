@@ -2,7 +2,7 @@
     "field": {
         "nlos": 128,
         "nopen": 60,
-        "size": 10000,
+        "size": 5000,
         "nclosed": 15
     },
     "sparks": {
@@ -26,15 +26,6 @@
         }
     },
     "anomalies": [
-        {
-            "_description": "Smooth deeper off-axis anomaly without polar-cap pinch",
-             "r": 0.95,
-             "theta": 35.05,
-             "phi": 109.21,
-             "m" : 0.083,
-             "theta_m": 35.05,
-             "phi_m": 109.21
-        }
     ],
     "psr": {
         "P3": [
@@ -1576,11 +1567,11 @@
             17.54
         ],
         "P0": 0.518,
-        "spark_radius": 3,
+        "spark_radius": 38,
         "noise_level": 0.08,
         "PDOT": 6.23e-17,
         "alpha": 30,
-        "npulse": 1024,
+        "npulse": 1536,
         "beta": 5.3,
         "output_num": 19,
         "R_em": 500000,

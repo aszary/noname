@@ -656,6 +656,8 @@ end
 
 
 
+    
+
     """
         generate_signal_new(psr; noise_level=0.0, v_scale=0.3)
 
@@ -671,6 +673,8 @@ end
     and used to stretch the Gaussian sigma proportionally to the cap shape.
     No boundary-point scan is required — the cost per inner iteration is O(1).
     """
+
+    # ADDED CHANGES !!!!!!
     function generate_signal_new(psr; noise_level=0.1, v_scale=0.3)
         @assert !isnothing(psr.ellipse_fit) "psr.ellipse_fit must be set before calling generate_signal_new"
 
@@ -697,12 +701,22 @@ end
 
         for (i, p) in enumerate(los_points)
             for (j, sparks) in enumerate(psr.sparks_locations)
+                ref_radius = (!isnothing(psr.spark_radii) && !isempty(psr.spark_radii[j])) ?
+                         max(maximum(psr.spark_radii[j]), 1e-6) : Float64(psr.spark_radius)
                 for (k, s) in enumerate(sparks)
+                    # Skip non-positive LBC spark radii (e.g. core spark at small P3)
+                    if !isnothing(psr.spark_radii) && psr.spark_radii[j][k] <= 0.0
+                        continue
+                    end
+
+                    amp = (!isnothing(psr.amplitudes) && !isempty(psr.amplitudes)) ? psr.amplitudes[mod1(k, length(psr.amplitudes))] : 1.0
+                    # Smooth fade-in/out proportional to spark area (1.0 for full sparks & solidbody)
+                    size_weight = isnothing(psr.spark_radii) ? 1.0 : clamp(psr.spark_radii[j][k] / ref_radius, 0.0, 1.0)^2
                     vec_ps  = p .- s
                     dist_ps = norm(vec_ps)
 
                     if dist_ps < 1e-6
-                        psr.signal[j, i] += 1.0
+                        psr.signal[j, i] += amp * size_weight
                         continue
                     end
 
@@ -718,22 +732,15 @@ end
                     r_2d = hypot(ue, ve)
 
                     local_sigma = if r_2d < 1e-10
-                        # vec_ps is nearly normal to the tangent plane — no deformation
                         base_sigmas[j][k]
                     else
-                        # Unit direction in the ellipse frame
                         cosφ = ue / r_2d
                         sinφ = ve / r_2d
-
-                        # Analytical arm length of the ellipse in direction φ
                         r_dir = ef.a * ef.b / hypot(ef.b * cosφ, ef.a * sinφ)
-
                         base_sigmas[j][k] * (r_dir / r_avg)
                     end
 
-                    amp = (!isnothing(psr.amplitudes) && !isempty(psr.amplitudes)) ? psr.amplitudes[mod1(k, length(psr.amplitudes))] : 1.0
-                    dist = norm(p - s)
-                    psr.signal[j, i] += amp * exp(-dist^2 / (2 * local_sigma^2))
+                    psr.signal[j, i] += amp * size_weight * exp(-dist_ps^2 / (2 * local_sigma^2))
                 end
             end
         end

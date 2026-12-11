@@ -764,6 +764,77 @@ module Sparks
     end
 
 
+    #EXPERIMENTAL
+    """
+    Returns the ellipse parameter angle t (in degrees) of spark `s` on `ef`.
+    """
+    function spark_ellipse_angle_deg(s, ef)
+        k = dot(ef.centroid, ef.z_hat) / dot(s, ef.z_hat)
+        p_tangent = k .* s
+        d = p_tangent - ef.centroid
+        u = dot(d, ef.x_hat)
+        v = dot(d, ef.y_hat)
+        du = u - ef.center_local[1]
+        dv = v - ef.center_local[2]
+        ue =  du * cos(ef.θ) + dv * sin(ef.θ)
+        ve = -du * sin(ef.θ) + dv * cos(ef.θ)
+        return rad2deg(atan(ve / ef.b, ue / ef.a))
+    end
+
+    """
+    Runs sparks simulation, for simple solidbody-like rotation.
+    If `sparks.solidbody` defines `p3_threshold` and `num_modes = [N_slow, N_fast]`,
+    the spark count switches cleanly between modes while preserving Spark #1's phase.
+    """
+    function simulate_sparks_solidbody(psr)
+
+        if isnothing(psr.sparks) || isempty(psr.sparks)
+            println("Init sparks first: e.g. Sparks.init_sparks1!()...")
+            return
+        end
+
+        if isnothing(psr.ellipse_fit)
+            println("Generate open lines first: Lines.generate_open!()!")
+            return
+        end
+        ef = psr.ellipse_fit
+        sc = psr.sparks_config
+        si = sc.init
+
+        use_modes = haskey(sc, :solidbody) && haskey(sc.solidbody, :num_modes)
+        if use_modes
+            p3_thresh = Float64(sc.solidbody.p3_threshold)
+            n_high    = Int(sc.solidbody.num_modes[1]) # used when P3 >= p3_threshold
+            n_low     = Int(sc.solidbody.num_modes[2]) # used when P3 <  p3_threshold
+            rfs_vec   = collect(si.rfs)
+            spacing   = get(si, :spacing, "t")
+            current_n = Int(si.num)
+        end
+
+        track_angle = calculate_solidbody_track_angle(psr, ef)
+
+        for i in 1:psr.npulse
+            current_p3 = psr.p3[mod1(i, length(psr.p3))]
+
+            if use_modes
+                target_n = current_p3 >= p3_thresh ? n_high : n_low
+                if target_n != current_n
+                    los_ref = [psr.los_lines[end][1][end], psr.los_lines[end][2][end], psr.los_lines[end][3][end]]
+                    _, closest_idx = findmin(s -> norm(s - los_ref), psr.sparks)
+                    phase_deg = spark_ellipse_angle_deg(psr.sparks[closest_idx], ef)
+                    init_sparks1_ellipse!(psr; rfs=rfs_vec, num=target_n, spacing=spacing, phase=phase_deg)
+                    track_angle = calculate_solidbody_track_angle(psr, ef)
+                    current_n = target_n
+                end
+            end
+
+            angle_per_step = track_angle / current_p3
+
+            Lines.SolidBody.rotate_sparks!(psr.sparks, ef, angle_per_step)
+            push!(psr.sparks_locations, deepcopy(psr.sparks))
+        end
+
+    end
 
 
     """
@@ -772,7 +843,7 @@ module Sparks
     vector), so the rotation angle is recomputed every pulse from the current
     P3 value, allowing P3 to change over time.
     """
-    function simulate_sparks_solidbody(psr)
+    function simulate_sparks_solidbody2(psr)
 
         if isnothing(psr.sparks) || isempty(psr.sparks)
             println("Init sparks first: e.g. Sparks.init_sparks1!()...")
@@ -832,6 +903,78 @@ module Sparks
     end
 
 
+    """
+    Computes per-pulse spark radius for LBC from `sparks.lbc` config:
+      - `p3_threshold` + `radius_modes = [r_high_p3, r_low_p3]` (discrete modes)
+      - `p3_ref` + `radius_gamma` (continuous scaling: r = r0 * (P3 / p3_ref)^gamma)
+      - otherwise constant `psr.spark_radius`
+    """
+    function calculate_lbc_spark_radii(psr)
+        sc = psr.sparks_config
+        lbc_cfg = haskey(sc, :lbc) ? sc.lbc : (;)
+        r0 = Float64(psr.spark_radius)
+
+        if haskey(lbc_cfg, :radius_modes) && haskey(lbc_cfg, :p3_threshold)
+            p3_th  = Float64(lbc_cfg.p3_threshold)
+            r_high = Float64(lbc_cfg.radius_modes[1]) # used when P3 >= p3_threshold
+            r_low  = Float64(lbc_cfg.radius_modes[2]) # used when P3 <  p3_threshold
+            return [psr.p3[mod1(i, length(psr.p3))] >= p3_th ? r_high : r_low for i in 1:psr.npulse]
+        elseif haskey(lbc_cfg, :radius_gamma) && haskey(lbc_cfg, :p3_ref)
+            gamma  = Float64(lbc_cfg.radius_gamma)
+            p3_ref = Float64(lbc_cfg.p3_ref)
+            return [r0 * (psr.p3[mod1(i, length(psr.p3))] / p3_ref)^gamma for i in 1:psr.npulse]
+        else
+            return fill(r0, psr.npulse)
+        end
+    end
+
+    function calculate_lbc_drift_distance(psr, ef, h_sprk_arr=fill(Float64(psr.spark_radius), psr.npulse))
+        h_drft = zeros(Float64, psr.npulse)
+        for i in 1:psr.npulse
+            a_sprk = h_sprk_arr[mod1(i, length(h_sprk_arr))]
+            b_sprk = a_sprk * ef.b / ef.a
+
+            a_o = ef.a
+            a_i = a_o - 2 * a_sprk
+            b_o = ef.b
+            b_i = b_o - 2 * b_sprk
+
+            N_outer = max(1, floor(Int, 0.75 * (a_o*b_o - a_i*b_i) / (a_sprk*b_sprk)))
+            theta_sp1 = 2 * pi / N_outer
+            mean_outer_radius = 0.5 * (ef.a + (ef.a - 2 * a_sprk))
+
+            current_p3 = psr.p3[mod1(i, length(psr.p3))]
+            del_theta_drift = theta_sp1 / current_p3
+            h_drft[i] = del_theta_drift * mean_outer_radius
+        end
+        return h_drft
+    end
+
+    function simulate_sparks_lbc(psr; n_steps=100, co_angl=30.0)
+        if isnothing(psr.ellipse_fit)
+            println("Generate open lines first: Lines.generate_open!()!")
+            return
+        end
+        ef = psr.ellipse_fit
+
+        println("Polar cap ellipse: a=$(ef.a) b=$(ef.b) θ=$(rad2deg(ef.θ))°")
+
+        h_sprk_arr = calculate_lbc_spark_radii(psr)
+        h_drft     = calculate_lbc_drift_distance(psr, ef, h_sprk_arr)
+
+        positions, sizes = LBC.generate_sparks(psr, ef;
+            a_cap   = ef.a,
+            b_cap   = ef.b,
+            th_cap  = rad2deg(ef.θ),
+            h_sprk  = h_sprk_arr,
+            co_angl = co_angl,
+            h_drft  = h_drft,
+            n_steps = n_steps)
+
+        psr.sparks = positions[1]
+        psr.sparks_locations = positions
+        psr.spark_radii = sizes
+    end
 
     """
     Analytically calculates the pseudo-distance (h_drft) required to force
@@ -839,7 +982,7 @@ module Sparks
     Returns one h_drft value per pulse (Vector{Float64} of length psr.npulse),
     since psr.p3 may vary from pulse to pulse.
     """
-    function calculate_lbc_drift_distance(psr, ef)
+    function calculate_lbc_drift_distance2(psr, ef)
         a_sprk = psr.spark_radius
         b_sprk = a_sprk * ef.b / ef.a
 
@@ -874,7 +1017,7 @@ module Sparks
     """
     Runs sparks simulation, for LBC model 
     """
-    function simulate_sparks_lbc(psr; n_steps=100, co_angl=30.0)
+    function simulate_sparks_lbc2(psr; n_steps=100, co_angl=30.0)
 
         if isnothing(psr.ellipse_fit)
             println("Generate open lines first: Lines.generate_open!()!")

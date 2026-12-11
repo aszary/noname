@@ -336,6 +336,7 @@ module NoName
         #psr = Pulsar("input/J1555-3134_2peaks.json")
         #psr = Pulsar("input/J1555-3134_2values.json")
         psr = Pulsar("input/1555-3134_singleP3.json")
+        #psr = Pulsar("input/J1555-3134_2P3_solidbody(nosep).json")
         #psr = Pulsar("input/3.json")
         #psr = Pulsar("input/4.json")
         
@@ -412,7 +413,7 @@ module NoName
 
         #POD TEN 555
         # Fig. 1 equivalent: 256-pulse stack (set yreversed=false if you want pulse 1 at bottom)
-        #Plot.pulses(psr; start=1, number=256)
+        Plot.pulses(psr; start=1, number=256)
         #Plot.pulses(psr, number=psr.npulse)
 
         # Fig. 4 (right) equivalent: LRFS with both peaks F1 (~0.057) and F2 (~0.098)
@@ -422,7 +423,7 @@ module NoName
         #Plot.slrfs(psr; win=256, step=50, pad_factor=1, window=:rect,
         #        darkness=0.8, show_true_p3=false)
 
-        Plot.lrfs3(psr; start=1, number=psr.npulse, n_peaks=2, min_df=0.02, darkness=0.5, flip_phase=false)
+        Plot.lrfs3(psr; start=1, number=psr.npulse,  peak_freqs=[0.0588, 0.097], min_df=0.02, darkness=0.5, flip_phase=false)
 
         # Interactive SLRFS explorer to inspect how the two peaks behave window by window
         #Plot.slrfs_interactive(psr; win=256, step=25, n_peaks=2, min_df=0.02, darkness=0.5)
@@ -431,7 +432,7 @@ module NoName
         #Plot.slrfs_basu(psr)
         
         #forces both peaks & trailing peak at 0°
-        Plot.slrfs_basu(psr; nfft=256, step=50, n_peaks=2, ref_lon=9.4)
+        #Plot.slrfs_basu(psr; nfft=256, step=50, n_peaks=2, ref_lon=9.4)
 
     end
 

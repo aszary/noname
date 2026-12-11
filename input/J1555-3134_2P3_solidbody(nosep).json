@@ -6,23 +6,19 @@
         "nclosed": 15
     },
     "sparks": {
-        "init": {
-            "rfs": [
-                0.56
-            ],
-            "method": "ellipse",
-            "num": 5,
-            "phase": 0,
-            "spacing": "t"
-        },
         "model": "solidbody",
-        "mc": {
-            "save_every": 10,
-            "speedup": 10.1,
-            "n_steps": 10240
+        "solidbody": {
+            "p3_threshold": 13.0,
+            "num_modes": [5, 6]
         },
-        "lbc": {
-            "co_angl": 0
+        "mc": { "n_steps": 5120, "save_every": 10, "speedup": 10.1 },
+        "lbc": { "co_angl": 0.0 },
+        "init": {
+            "method": "ellipse",
+            "rfs": [0.56],
+            "num": 5,
+            "spacing": "t",
+            "phase": 0.0
         }
     },
     "anomalies": [
